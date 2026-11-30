@@ -8,24 +8,24 @@
   installShellFiles,
 }:
 let
-  version = "1.14.6";
+  version = "1.14.7";
 
   sources = {
     x86_64-linux = {
       asset = "talosctl-linux-amd64";
-      hash = "sha256-Eazef3V4/+nL5vuDSbNFlQZfWX3ghCYVmC41CzZd6Yc=";
+      hash = "sha256-gj3rhuINefCNAAsmbmPkv/x3LugDZM5AW61WWbys+xg=";
     };
     aarch64-linux = {
       asset = "talosctl-linux-arm64";
-      hash = "sha256-/SLgZ414MQVkbYJMI+5Fz3pX9zftridMpBN20DpN72U=";
+      hash = "sha256-tVN8nlmrYMdjvumrR2v5NuzUAHmf9nDh8ejhkYL4Izo=";
     };
     x86_64-darwin = {
       asset = "talosctl-darwin-amd64";
-      hash = "sha256-y0YOOI3gBijX1CvrbKA3YDAlGVwFEV3p7CVEKocKoe0=";
+      hash = "sha256-o+N10AHqBOm0Fh65l2qxSr1Od5V+m20z6JSkGnxhUus=";
     };
     aarch64-darwin = {
       asset = "talosctl-darwin-arm64";
-      hash = "sha256-3SkHmHAtYM6MH1n0wiPVvbycBjjbRamCfX9stL1KPzk=";
+      hash = "sha256-frZpbq1/axokUfxQ8CL0Y0za9ymK+WPhPCkMVYPhhbk=";
     };
   };
 
