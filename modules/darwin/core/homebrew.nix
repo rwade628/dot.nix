@@ -28,6 +28,7 @@ in
       # onActivation.cleanup no longer "none", dropping it from this list is
       # what uninstalls it, not merely a bookkeeping change.
       "ghostty"
+      "bruno"
     ]
     # Candidate for removal: nix already provides git-credential-osxkeychain
     # via the git in modules/darwin/core/packages.nix. Work hosts get GCM from
