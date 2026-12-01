@@ -53,13 +53,14 @@
       # Terminal / file managers
       superfile # Interactive terminal file manager
       file # MIME type detection
-      sesh # tmux session manager
+      # sesh # tmux session manager
       # tmux comes from programs.tmux (modules/home/core/tmux)
 
       # CLI power tools & utilities
       act # Run GitHub Actions locally
       bandwhich # Network bandwidth monitor
       bat # Cat clone with syntax highlighting
+      bruno-cli # CLI for Bruno API Client
       # btop comes from programs.btop (modules/home/core/btop.nix)
       devbox # Nix-based dev environments
       dnsutils # DNS tools (dig, nslookup, host)
