@@ -62,7 +62,7 @@ let
     claude-code =
       let
         # claude-code-pin-start
-        version = "2.1.335";
+        version = "2.1.336";
 
         platforms = {
           x86_64-linux = "linux-x64";
@@ -70,8 +70,8 @@ let
         };
 
         hashes = {
-          x86_64-linux = "sha256-5ywPcrHjV942TjEkkNtVXRuCgYzb5zBIQrnr242SFDw=";
-          aarch64-darwin = "sha256-i4we0sMbI0Pt8X9V8u33xBGFAGRW02y4NDCgQ+m/FiU=";
+          x86_64-linux = "sha256-es/1CH0rZDrRUAU/rXEr6FyqMKCbbxQGZKFQvfl+KQk=";
+          aarch64-darwin = "sha256-KczYhQHbED+V6u4VTUtZ+R2B+/aj833EvKf49huaurk=";
         };
         # claude-code-pin-end
 
