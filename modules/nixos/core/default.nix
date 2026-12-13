@@ -24,6 +24,14 @@
 
   environment.localBinInPath = true;
 
+  # System-wide GC. The home-manager programs.nh.clean (modules/home/core)
+  # only runs `nh clean user`, which never prunes system generations.
+  programs.nh = {
+    enable = true;
+    clean.enable = true;
+    clean.extraArgs = "--keep-since 10d --keep 10";
+  };
+
   services.devmon.enable = true;
 
   # Printing is a desktop-oriented service - servers have no use for it
