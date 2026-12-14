@@ -1,4 +1,4 @@
-{ ... }:
+{ config, pkgs, ... }:
 {
   # GPU access is for containers only. NixOS-WSL's useWindowsDriver already
   # links the Windows driver's libcuda/nvidia-smi into /run/opengl-driver and
@@ -21,4 +21,14 @@
   };
 
   virtualisation.docker.enable = true;
+
+  # Native (non-container) CUDA programs run through nix-ld, e.g. Basalt's
+  # prebuilt release archive: the Windows driver's libcuda (wslLib) plus the
+  # CUDA 13 runtime and cuBLAS it links against. libstdc++ already comes from
+  # the core nix-ld list.
+  programs.nix-ld.libraries = [
+    config.wsl.wslLib
+    pkgs.cudaPackages_13.cuda_cudart
+    pkgs.cudaPackages_13.libcublas
+  ];
 }
