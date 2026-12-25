@@ -1,0 +1,78 @@
+name: Retry when no runner was available
+
+# GitHub cancels a job that gets no hosted runner within 15 minutes, and that
+# limit can't be changed. macOS runners have been short since late 2026
+# (https://github.com/orgs/community/discussions/211885), so re-run those jobs
+# a few times, spaced out, before giving up. Real failures are left alone.
+# See docs/adr/0005-nix-cache-moves-to-cluster-ci-builds-all-platforms.md
+
+on:
+  workflow_run: # only takes effect from the default branch
+    workflows: [Build and cache]
+    types: [completed]
+
+permissions:
+  contents: read
+
+jobs:
+  retry:
+    name: Re-run jobs that got no runner
+    # Attempt 1 only: the script below follows its own re-runs to the end.
+    if: >-
+      github.event.workflow_run.run_attempt == 1
+      && github.event.workflow_run.head_branch == 'main'
+      && contains(fromJson('["failure", "cancelled"]'), github.event.workflow_run.conclusion)
+    runs-on: ubuntu-latest
+    # 4 retries of 30 min delay + 15 min queueing, plus one full build.
+    timeout-minutes: 350
+    permissions:
+      contents: read
+      actions: write # re-run jobs
+      checks: read # read their annotations
+    outputs:
+      state: ${{ steps.retry.outputs.state }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Retry
+        id: retry
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+        run: |
+          state=$(scripts/ci/retry_no_runner.sh "$RUN_ID")
+          echo "state=$state" | tee -a "$GITHUB_OUTPUT"
+
+  # A real failure on a later attempt is alerted by that run's own
+  # notify-failure job; this covers giving up, being superseded (tonight's
+  # lockfile update is lost either way) and the retry job itself breaking.
+  alert:
+    name: Alert when a nightly never got a runner
+    needs: retry
+    if: >-
+      always()
+      && needs.retry.result != 'skipped'
+      && (needs.retry.result != 'success' || contains(fromJson('["no-runner", "superseded"]'), needs.retry.outputs.state))
+      && (github.event.workflow_run.event == 'schedule' || github.event.workflow_run.display_title == 'Nightly build and cache')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write # tailscale/github-action exchanges this for a tailnet auth key
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Join tailnet
+        uses: tailscale/github-action@064b10558093f38325e838ddea35486bdc6b1d5c # v4.4.0
+        with:
+          oauth-client-id: ${{ vars.TS_OAUTH_CLIENT_ID }}
+          audience: ${{ vars.TS_AUDIENCE }}
+          tags: tag:ci
+
+      - name: Notify Alertmanager
+        env:
+          ALERTMANAGER_URL: ${{ vars.ALERTMANAGER_URL }}
+          RUN_URL: ${{ github.event.workflow_run.html_url }}
+        run: |
+          scripts/ci/notify_alertmanager.sh DotNixNightlyNoRunner warning \
+            "dot.nix nightly gave up: GitHub had no runner for it" "$RUN_URL"

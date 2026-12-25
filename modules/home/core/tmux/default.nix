@@ -67,6 +67,9 @@ in
       # Windows Terminal falls back to 256-color quantization (catppuccin's
       # dark hexes then round to near-black).
       set -ga terminal-features ",xterm-256color:RGB"
+      # Pass clickable links (OSC 8) through to the outer terminal; tmux
+      # drops them unless the terminal is declared to support them.
+      set -ga terminal-features ",xterm*:hyperlinks"
 
       # VIM like resize
       bind -r C-k resize-pane -U

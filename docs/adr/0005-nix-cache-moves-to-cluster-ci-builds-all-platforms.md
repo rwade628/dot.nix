@@ -46,3 +46,23 @@ just staying on `main`) followed by `nh os switch .` now rebuilds against a `fla
 has already built and cached, on every host `packages`/`nixosConfigurations`/
 `darwinConfigurations` covers — so the script's SSH-and-override dance no longer buys a better
 cache hit rate than not having it, and it was deleted rather than repointed.
+
+## Follow-up: one macOS job, retried when GitHub has no runner
+
+From late 2026 GitHub's free macOS runners ran short: a job that gets no runner within 15 minutes
+is cancelled, and that limit isn't configurable. In December 37 of 124 macOS jobs died that way.
+With one job per Darwin output, any one of them failing sank the run, so 14 of 31 runs failed.
+
+- All Darwin outputs now build in **one macOS job**, one after another, each pushed as soon as it's
+  built. It costs some parallelism but needs one runner instead of four. Discovery is still generic.
+- `prepare` evaluates the Darwin outputs on Linux and **skips the macOS job** when they're all cached.
+- `retry-no-runner.yml` **re-runs jobs that got no runner**, up to four times, 30 minutes apart, unless
+  a newer run has started. Real failures are never retried.
+- The nightly **still doesn't advance `flake.lock` without a green macOS build**. Letting Linux go
+  ahead alone would break the guarantee above; the cost is that `loki` waits for macOS too.
+- Timeouts and missing runners both end as `cancelled`, which the nightly alert used to ignore. It now
+  covers both, and a missing runner alerts separately, at lower severity, once retries give up.
+
+Considered: paid larger runners (they have capacity, but cost money on a public repo that otherwise
+builds free) and `idun` as a self-hosted runner (GitHub advises against those on public repos, where
+a fork's pull request could run code on the machine).

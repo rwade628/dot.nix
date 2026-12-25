@@ -1,5 +1,9 @@
 name: Build and cache
 
+# retry-no-runner.yml recognises a nightly (real or simulated) by this title.
+# Empty falls back to GitHub's default, the commit message.
+run-name: ${{ (github.event_name == 'schedule' || inputs.simulate_nightly == true) && 'Nightly build and cache' || '' }}
+
 # Replaces the old TrueNAS nix-auto-build systemd timer: builds every flake output
 # generically (no hand-maintained package list) and pushes to the Attic cache
 # (fafnir) over Tailscale. CI is the cache's only writer.
@@ -34,6 +38,9 @@ jobs:
   prepare:
     name: Discover flake outputs
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write # for tailscale/github-action, as in `build`
     outputs:
       matrix: ${{ steps.matrix.outputs.matrix }}
       pinned-changed: ${{ steps.pinned-updates.outputs.changed }}
@@ -115,56 +122,77 @@ jobs:
           name: pinned-updates
           path: pinned-updates.patch
 
+      # Only so the next step can see what's in fafnir. If this fails, nothing
+      # Darwin looks cached and the macOS job simply runs.
+      - name: Join tailnet
+        continue-on-error: true
+        uses: tailscale/github-action@064b10558093f38325e838ddea35486bdc6b1d5c # v4.4.0
+        with:
+          oauth-client-id: ${{ vars.TS_OAUTH_CLIENT_ID }}
+          audience: ${{ vars.TS_AUDIENCE }}
+          tags: tag:ci
+
+      # One matrix entry per Linux output, but a single one for everything
+      # Darwin: hosted macOS runners are scarce, a job that gets none within 15
+      # minutes is cancelled, and one missing job fails the whole run. If every
+      # Darwin output is already cached there is no macOS job at all.
       - name: Compute build matrix
         id: matrix
         run: |
           set -euo pipefail
 
-          runners='{"x86_64-linux":"ubuntu-latest","aarch64-darwin":"macos-latest"}'
-
           matrix='[]'
+          add() { matrix=$(jq -c --argjson new "$1" '. + $new' <<<"$matrix"); }
 
-          # packages.<system>.* for every system this flake evaluates
-          for system in x86_64-linux aarch64-darwin; do
-            runner=$(jq -r --arg s "$system" '.[$s]' <<<"$runners")
-            names=$(nix eval --json ".#packages.${system}" --apply builtins.attrNames)
-            entries=$(jq -c --arg system "$system" --arg runner "$runner" \
-              '[.[] | {kind: "package", system: $system, runner: $runner, name: ., attr: ("packages." + $system + "." + .)}]' \
-              <<<"$names")
-            matrix=$(jq -c -n --argjson a "$matrix" --argjson b "$entries" '$a + $b')
-          done
+          # packages.x86_64-linux.*
+          names=$(nix eval --json ".#packages.x86_64-linux" --apply builtins.attrNames)
+          add "$(jq -c 'map("packages.x86_64-linux." + . | {name: ., runner: "ubuntu-latest", timeout: 45, attrs: [.]})' <<<"$names")"
 
           # every nixosConfigurations output except "nixos" (not deployed anywhere)
           nixos_systems=$(nix eval --json '.#nixosConfigurations' \
             --apply 'cfgs: builtins.mapAttrs (n: c: c.config.nixpkgs.hostPlatform.system) cfgs')
-          entries=$(jq -c --argjson runners "$runners" \
-            '[to_entries[] | select(.key != "nixos") | {kind: "nixos", system: .value, runner: $runners[.value], name: .key, attr: ("nixosConfigurations." + .key + ".config.system.build.toplevel")}]' \
-            <<<"$nixos_systems")
-          matrix=$(jq -c -n --argjson a "$matrix" --argjson b "$entries" '$a + $b')
+          nixos_systems=$(jq -c 'del(.nixos)' <<<"$nixos_systems")
+          add "$(jq -c 'keys | map("nixosConfigurations." + . + ".config.system.build.toplevel" | {name: ., runner: "ubuntu-latest", timeout: 45, attrs: [.]})' <<<"$nixos_systems")"
 
-          # every darwinConfigurations output
+          # every darwinConfigurations output (idun first: brokkr is close to a
+          # subset of it), then packages.aarch64-darwin.*, which are normally
+          # part of a host's closure already and so cost nothing extra
           darwin_systems=$(nix eval --json '.#darwinConfigurations' \
             --apply 'cfgs: builtins.mapAttrs (n: c: c.config.nixpkgs.hostPlatform.system) cfgs')
-          entries=$(jq -c --argjson runners "$runners" \
-            '[to_entries[] | {kind: "darwin", system: .value, runner: $runners[.value], name: .key, attr: ("darwinConfigurations." + .key + ".config.system.build.toplevel")}]' \
-            <<<"$darwin_systems")
-          matrix=$(jq -c -n --argjson a "$matrix" --argjson b "$entries" '$a + $b')
+          names=$(nix eval --json ".#packages.aarch64-darwin" --apply builtins.attrNames)
+          darwin_attrs=$(jq -c --argjson packages "$names" '
+            (keys | sort_by(. != "idun") | map("darwinConfigurations." + . + ".config.system.build.toplevel"))
+            + ($packages | map("packages.aarch64-darwin." + .))' <<<"$darwin_systems")
 
-          # Every host's system must be one of the $runners keys above, or
-          # `runs-on` for that matrix entry would silently be `null` -
-          # nixosConfigurations/darwinConfigurations aren't restricted to
-          # the flake's own `systems` list the way packages.* is, so a new
-          # host on an unmapped system wouldn't be caught any other way.
-          unmapped=$(jq -c '[.[] | select(.runner == null)]' <<<"$matrix")
+          # Every host must be on the system its runner above provides -
+          # nixosConfigurations/darwinConfigurations aren't restricted to the
+          # flake's own `systems` list the way packages.* is, so a new host on
+          # another system wouldn't be caught any other way.
+          unmapped=$(jq -c -n --argjson n "$nixos_systems" --argjson d "$darwin_systems" \
+            '[($n | to_entries[] | select(.value != "x86_64-linux")), ($d | to_entries[] | select(.value != "aarch64-darwin"))]')
           if [ "$unmapped" != "[]" ]; then
             echo "::error::no runner mapping for: $unmapped" >&2
             exit 1
           fi
 
+          # Linux can't build Darwin outputs but can evaluate them. Any error
+          # here counts as "not cached", so the macOS job reports it properly.
+          mapfile -t installables < <(jq -r '.[] | ".#" + .' <<<"$darwin_attrs")
+          if nix build --dry-run --no-link \
+              --option extra-substituters "http://attic.warbler-matrix.ts.net:8080/fafnir https://nix-community.cachix.org" \
+              --option extra-trusted-public-keys "fafnir:i+z8sCEUusMjfDIEPANiEGrNknaq7ajf8iUwiYwCc8U= nix-community.cachix.org-1:mB9FSh9qf2dCimDSUo8Zy7bkq5CX+/rkCWyvRCYg3Fs=" \
+              "${installables[@]}" > /tmp/darwin-plan.log 2>&1 \
+              && ! grep -q 'will be built:$' /tmp/darwin-plan.log; then
+            echo "Every Darwin output is already cached - no macOS job needed." | tee -a "$GITHUB_STEP_SUMMARY"
+          else
+            tail -n 20 /tmp/darwin-plan.log
+            add "$(jq -c '[{name: "aarch64-darwin", runner: "macos-latest", timeout: 90, attrs: .}]' <<<"$darwin_attrs")"
+          fi
+
           echo "matrix={\"include\":$matrix}" >> "$GITHUB_OUTPUT"
 
   build:
-    name: ${{ matrix.attr }}
+    name: ${{ matrix.name }}
     needs: prepare
     permissions:
       id-token: write # tailscale/github-action exchanges this for a tailnet auth key (workload identity federation, no static OAuth secret)
@@ -177,7 +205,9 @@ jobs:
     # CUDA), not for a fresh/uncached package quietly compiling for hours
     # (e.g. nodejs running its full upstream test suite from scratch) -
     # that should fail fast instead of burning the whole 6h default.
-    timeout-minutes: 45
+    # The macOS job builds several outputs in a row, so it gets longer.
+    # (Waiting for a runner doesn't count towards this.)
+    timeout-minutes: ${{ matrix.timeout }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -237,145 +267,22 @@ jobs:
           nixpkgs_nix=$(nix build --no-link --print-out-paths --inputs-from . nixpkgs#nix)
           echo "$nixpkgs_nix/bin" >> "$GITHUB_PATH"
 
-      # Cheap upfront diagnostic: lists exactly which derivations aren't
-      # substitutable from any configured cache and would have to be built
-      # from scratch - before spending any real time on the build below.
-      # This is what would have flagged nodejs-slim-26.9.0 as the blocker in
-      # seconds instead of two hours. Raw `nix build --dry-run` output is
-      # mostly noise for that purpose: eval-time chatter (copying/unpacking/
-      # trace lines from resolving flake inputs) and, when nothing needs
-      # building, a paths-to-fetch list that can run into the thousands of
-      # lines. Reshape it into: the fetch count/size as one line, a bolded
-      # "nothing to build" when fully cached, or the derivation list under a
-      # collapsed <details> (still there, just not unfolded by default).
-      #
-      # The plan also gates the rest of the job: when nothing has to be built,
-      # every output is already substitutable from a cache, so `Build` would
-      # only download the whole closure to throw it away (--no-link) and
-      # there'd be nothing new to push to Attic. Skipping those steps saves
-      # that bandwidth (theirs and ours) and still finishes green.
-      - name: Show what would be built from source
-        id: plan
-        run: |
-          nix build --dry-run --no-link ".#${{ matrix.attr }}" > /tmp/plan.log 2>&1
-          if grep -q 'will be built:$' /tmp/plan.log; then
-            echo "needs-build=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "needs-build=false" >> "$GITHUB_OUTPUT"
-          fi
-          {
-            echo "### Build plan for \`${{ matrix.attr }}\`"
-            echo
-            awk '
-              /^copying path '"'"'/ { next }
-              /^unpacking '"'"'/ { next }
-              /^trace: / { next }
-              /will be built:$/ {
-                header = $0
-                sub(/:$/, "", header)
-                print "**" header "**"
-                print ""
-                print "<details><summary>Show derivations</summary>"
-                print ""
-                print "```"
-                state = "building"
-                next
-              }
-              /will be fetched/ {
-                if (state == "building") {
-                  print "```"
-                  print "</details>"
-                  print ""
-                } else if (state != "fetching") {
-                  print "Nothing to build from source."
-                  print ""
-                }
-                print
-                state = "fetching"
-                next
-              }
-              state == "building" && /^  / { print; next }
-              state == "fetching" && /^  / { next }
-              /^[[:space:]]*$/ { next }
-              { print }
-              END {
-                if (state == "building") { print "```"; print "</details>" }
-              }
-            ' /tmp/plan.log
-            if [ "$(grep -c 'will be built:$' /tmp/plan.log)" = 0 ]; then
-              echo "**Already fully cached - skipping build and push, nothing to download.**"
-            fi
-          } | tee -a "$GITHUB_STEP_SUMMARY"
-
-      # -L/--print-build-logs streams each derivation's build output live
-      # instead of staying silent until failure (or success) - so a slow
-      # from-source build is visibly making progress rather than looking
-      # hung, and its full log is inline here instead of needing a
-      # separate `nix log` run against a store path from a finished job.
-      # stderr (where -L's substitution/build messages go) is teed to a
-      # file so the next step can report where paths actually came from,
-      # without losing the live-streamed log in the Actions UI.
-      - name: Build
-        if: steps.plan.outputs.needs-build == 'true'
-        run: |
-          nix build -L --no-link --print-out-paths ".#${{ matrix.attr }}" \
-            > /tmp/out-paths \
-            2> >(tee /tmp/build-stderr.log >&2)
-
-      # Answers "did this just pull from cache.nixos.org (free CDN), from
-      # fafnir over the tailnet (homelab's own bandwidth), or actually
-      # compile from source?" - fafnir's nix-cache-info advertises Priority
-      # 41 vs. cache.nixos.org's 40 (lower wins), so on runners it's only
-      # ever hit for paths that aren't mirrored upstream; this just makes
-      # that visible instead of it being buried in the full build log. attic
-      # push below dedupes server-side against what fafnir already has, so
-      # re-pushing an unchanged closure is cheap - see
-      # https://docs.attic.rs/tutorial.html.
-      - name: Show where paths came from
-        if: always() && steps.plan.outputs.needs-build == 'true'
-        run: |
-          {
-            echo "### Fetch/build breakdown for \`${{ matrix.attr }}\`"
-            echo
-            if [ -s /tmp/build-stderr.log ]; then
-              built=$(grep -c "^building '" /tmp/build-stderr.log || true)
-              echo "- Built from source: **${built:-0}**"
-              grep -oE "copying path '[^']+' from '[^']+'\.\.\.$" /tmp/build-stderr.log \
-                | sed -E "s/.*from '([^']+)'\.\.\.\$/\1/" \
-                | sed -E 's#^https://cache\.nixos\.org.*#cache.nixos.org (public)#; s#^http://attic\.warbler-matrix\.ts\.net.*#fafnir (homelab)#; s#^https://nix-community\.cachix\.org.*#nix-community (cachix)#' \
-                | sort | uniq -c | sort -rn \
-                | awk '{count=$1; $1=""; sub(/^ /, ""); print "- Fetched from " $0 ": **" count "**"}'
-            else
-              echo "No build log captured (step above didn't run or produced no output)."
-            fi
-          } | tee -a "$GITHUB_STEP_SUMMARY"
-
-      - name: Push to Attic
-        if: steps.plan.outputs.needs-build == 'true'
+      # Several outputs can share one job (see "Compute build matrix"). Each is
+      # pushed as soon as it's built, and one failing doesn't stop the rest,
+      # so a failure or timeout never throws away a finished build.
+      - name: Build and push
         env:
+          ATTRS: ${{ toJson(matrix.attrs) }}
           ATTIC_ENDPOINT: ${{ vars.ATTIC_ENDPOINT }}
           ATTIC_TOKEN: ${{ secrets.ATTIC_TOKEN }}
         run: |
-          nix run --inputs-from . nixpkgs#attic-client -- login ci "$ATTIC_ENDPOINT" "$ATTIC_TOKEN"
-          # -j 1: fafnir's sqlite DB is single-writer; concurrent uploads of large
-          # NARs (e.g. CUDA libs) exhaust its connection pool and 500/time out.
-          # That only serializes this job, though: after any big NAR lands
-          # (from this job or a sibling matrix job), the server's per-chunk
-          # cleanup can starve the pool for 30s and 500 the next request,
-          # whatever its size. Pushes are idempotent (already-cached paths are
-          # skipped), so just retry.
-          #
-          # --ignore-upstream-cache-filter: push cache.nixos.org-signed paths
-          # too. Its Fastly POP for the house (JAX) caps each stream at
-          # ~0.6 MB/s even on cache hits, while these runners pull at full
-          # speed - so fafnir mirrors whole closures and hosts fetch over the
-          # tailnet. Costs ~35-40 GiB at 30-day retention (PVC is 100Gi).
-          for attempt in 1 2 3; do
-            xargs nix run --inputs-from . nixpkgs#attic-client -- push -j 1 --ignore-upstream-cache-filter fafnir < /tmp/out-paths && exit 0
-            echo "::warning::attic push failed (attempt $attempt/3), retrying in 30s"
-            sleep 30
+          failed=0
+          for attr in $(jq -r '.[]' <<<"$ATTRS"); do
+            echo "::group::$attr"
+            scripts/ci/build_and_push.sh "$attr" || { echo "::error::$attr failed"; failed=1; }
+            echo "::endgroup::"
           done
-          exit 1
+          exit "$failed"
 
   commit-pinned-updates:
     name: Commit updated flake.lock and pinned packages
@@ -422,42 +329,43 @@ jobs:
     # file: a push-triggered failure is already visible in the commit/PR
     # status, so paging for it too would just be noise. `needs.*.result`
     # includes jobs skipped by their own `if:` (e.g. commit-pinned-updates
-    # when nothing changed), which is why this checks for 'failure'
-    # specifically rather than "not success".
-    if: always() && (github.event_name == 'schedule' || inputs.simulate_nightly == true) && contains(needs.*.result, 'failure')
+    # when nothing changed), so this can't just check for "not success".
+    # 'cancelled' matters: that, not 'failure', is how both a job timeout and
+    # a job that never got a runner end.
+    if: always() && (github.event_name == 'schedule' || inputs.simulate_nightly == true) && (contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled'))
     runs-on: ubuntu-latest
     permissions:
+      contents: read
+      actions: read # list this run's jobs
+      checks: read # read their annotations
       id-token: write # tailscale/github-action exchanges this for a tailnet auth key
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # If GitHub just had no runner for us, retry-no-runner.yml takes over and
+      # alerts itself once it gives up. If classifying fails, alert anyway.
+      - name: Classify the failure
+        id: classify
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          state=$(scripts/ci/classify_run.sh "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT") || state=failed
+          echo "state=$state" | tee -a "$GITHUB_OUTPUT"
+
       - name: Join tailnet
+        if: steps.classify.outputs.state != 'no-runner'
         uses: tailscale/github-action@064b10558093f38325e838ddea35486bdc6b1d5c # v4.4.0
         with:
           oauth-client-id: ${{ vars.TS_OAUTH_CLIENT_ID }}
           audience: ${{ vars.TS_AUDIENCE }}
           tags: tag:ci
 
-      # Posts straight to Alertmanager's v2 API. The `alertmanager`
-      # AlertmanagerConfig in the homelab cluster's o11y namespace already
-      # default-routes everything to Pushover; `severity: critical` just
-      # makes that explicit instead of relying on the fallthrough route.
-      # vars.ALERTMANAGER_URL is a tailnet hostname (Alertmanager exposed the
-      # same way grafana-service is), stored with a trailing slash to match
-      # ATTIC_ENDPOINT's convention - strip it so this doesn't double up
-      # with the leading slash below.
       - name: Notify Alertmanager
+        if: steps.classify.outputs.state != 'no-runner'
         env:
           ALERTMANAGER_URL: ${{ vars.ALERTMANAGER_URL }}
         run: |
-          curl -sf -X POST "${ALERTMANAGER_URL%/}/api/v2/alerts" \
-            -H 'Content-Type: application/json' \
-            -d '[{
-              "labels": {
-                "alertname": "DotNixNightlyCIFailed",
-                "severity": "critical",
-                "job": "dot.nix-nightly"
-              },
-              "annotations": {
-                "summary": "dot.nix nightly build-and-cache workflow failed",
-                "description": "Run: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
-              }
-            }]'
+          scripts/ci/notify_alertmanager.sh DotNixNightlyCIFailed critical \
+            "dot.nix nightly build-and-cache workflow failed" \
+            "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
