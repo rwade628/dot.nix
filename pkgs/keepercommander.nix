@@ -13,7 +13,7 @@
   python313,
 }:
 let
-  version = "18.2.1";
+  version = "18.2.2";
 in
 writeShellApplication {
   name = "keeper";
